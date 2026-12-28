@@ -48,16 +48,19 @@ ROOT = Path(__file__).resolve().parent.parent
 VOCAB_OFICIAL = 16384
 CTX_DEFECTO = 1000
 LOTE_DEFECTO = 128
+FILAS_POR_SHARD = 500_000
+SHARDS_CORPUS = 4
+FILAS_CORPUS = FILAS_POR_SHARD * SHARDS_CORPUS
 CHECKPOINTS = (0.10, 0.25, 0.50, 0.75, 1.00)
 
 ETAPAS: dict[str, dict[str, int]] = {
     "minigolfo": {
         "presupuesto_flops": 3 * 10**17,
-        "max_filas": 500_000,
+        "filas_referencia": 500_000,
     },
     "golfo": {
         "presupuesto_flops": 12 * 10**17,
-        "max_filas": 2_000_000,
+        "filas_referencia": 2_000_000,
     },
 }
 
@@ -461,14 +464,16 @@ def plan_presupuesto(
     lote: int = LOTE_DEFECTO,
     contexto: int | None = None,
     permitir_reempaquetado: bool = False,
+    limitar_a_datos: bool = False,
     presupuesto_flops: int | None = None,
     max_filas: int | None = None,
 ) -> dict[str, Any]:
-    """Calcula pasos, tokens, FLOPs y los 5 checkpoints sin superar FLOPs ni datos.
+    """Calcula pasos, tokens, shards, épocas y los 5 checkpoints dentro del presupuesto de FLOPs.
 
-    Aplica la regla sin repeticiones: el mínimo entre los pasos que caben en el presupuesto
-    de FLOPs y los disponibles en el prefijo de la etapa, redondeado hacia abajo al último
-    lote completo. Exige que el contexto coincida con el de ``medida``.
+    Por defecto el único límite es el presupuesto de FLOPs (redondeado hacia abajo al último
+    lote completo): modelos más pequeños pueden consumir más de 500.000 filas en minigolfo y
+    epochear en orden si superan los 2.000.000 de filas del corpus. Con ``limitar_a_datos=True``
+    (o pasando ``max_filas``) se aplica además el tope del prefijo de referencia sin repeticiones.
     """
     if etapa not in ETAPAS:
         raise ValueError(f"Etapa desconocida: {etapa!r}. Usa una de {sorted(ETAPAS)}.")
@@ -501,31 +506,38 @@ def plan_presupuesto(
 
     cfg_etapa = ETAPAS[etapa]
     tope_flops = int(presupuesto_flops if presupuesto_flops is not None else cfg_etapa["presupuesto_flops"])
-    tope_filas = int(max_filas if max_filas is not None else cfg_etapa["max_filas"])
-    if tope_flops <= 0 or tope_filas <= 0:
+    tope_filas_ref = int(max_filas if max_filas is not None else cfg_etapa["filas_referencia"])
+    if tope_flops <= 0 or tope_filas_ref <= 0:
         raise ValueError("presupuesto_flops y max_filas deben ser positivos.")
 
+    aplicar_tope_datos = limitar_a_datos or (max_filas is not None)
     tokens_por_paso = lote * ctx
     flops_por_paso = flops_tok * tokens_por_paso
-    max_tokens_etapa = tope_filas * CTX_DEFECTO
     pasos_por_flops = int(tope_flops // flops_por_paso)
-    pasos_por_datos = max_tokens_etapa // tokens_por_paso
-    pasos = min(pasos_por_flops, pasos_por_datos)
+    pasos_por_datos = (tope_filas_ref * CTX_DEFECTO) // tokens_por_paso
+
+    if aplicar_tope_datos:
+        pasos = min(pasos_por_flops, pasos_por_datos)
+        if pasos_por_datos < pasos_por_flops:
+            limitado_por = "datos"
+        elif pasos_por_flops < pasos_por_datos:
+            limitado_por = "flops"
+        else:
+            limitado_por = "ambos"
+    else:
+        pasos = pasos_por_flops
+        limitado_por = "flops"
+
     if pasos < 1:
         raise ValueError(
-            f"Ni un solo lote de {tokens_por_paso:,} tokens cabe en el presupuesto ({tope_flops:.3e} FLOPs) "
-            f"o en los tokens disponibles ({max_tokens_etapa:,})."
+            f"Ni un solo lote de {tokens_por_paso:,} tokens cabe en el presupuesto ({tope_flops:.3e} FLOPs)."
         )
-
-    if pasos_por_datos < pasos_por_flops:
-        limitado_por = "datos"
-    elif pasos_por_flops < pasos_por_datos:
-        limitado_por = "flops"
-    else:
-        limitado_por = "ambos"
 
     tokens = pasos * tokens_por_paso
     filas = math.ceil(tokens / CTX_DEFECTO)
+    shards_necesarios = min(math.ceil(filas / FILAS_POR_SHARD), SHARDS_CORPUS)
+    epocas_corpus = round(filas / FILAS_CORPUS, 4)
+    repite_corpus = filas > FILAS_CORPUS
     flops_criterio = flops_tok * tokens
     flops_total_causal = float(fpt_map["total_causal"]) * tokens
     flops_6nd = float(fpt_map["6nd_referencia"]) * tokens
@@ -548,16 +560,20 @@ def plan_presupuesto(
         "etapa": etapa,
         "criterio": criterio,
         "presupuesto_flops": tope_flops,
-        "max_filas_etapa": tope_filas,
+        "filas_referencia_etapa": tope_filas_ref,
+        "limitar_a_datos": aplicar_tope_datos,
         "lote": lote,
         "contexto": ctx,
         "reempaquetado": ctx != CTX_DEFECTO,
         "tokens_por_paso": tokens_por_paso,
         "pasos_por_flops": pasos_por_flops,
-        "pasos_por_datos": pasos_por_datos,
+        "pasos_por_datos_ref": pasos_por_datos,
         "pasos": pasos,
         "limitado_por": limitado_por,
         "filas": filas,
+        "shards_necesarios": shards_necesarios,
+        "epocas_corpus": epocas_corpus,
+        "repite_corpus": repite_corpus,
         "tokens": tokens,
         "flops_consumidos": round(flops_criterio),
         "porcentaje_presupuesto": round(100.0 * flops_criterio / tope_flops, 2),
@@ -624,7 +640,9 @@ def imprimir_informe(medida: dict[str, Any], plan: dict[str, Any]) -> None:
     )
     print(
         f"Plan: {_fmt_int(plan['pasos'])} pasos ({_fmt_int(plan['filas'])} filas, "
-        f"{_fmt_int(plan['tokens'])} tokens) | limitado por: {plan['limitado_por']}"
+        f"{_fmt_int(plan['tokens'])} tokens) | limitado por: {plan['limitado_por']} | "
+        f"shards: {plan['shards_necesarios']}/{SHARDS_CORPUS} | "
+        f"épocas sobre 2M: {plan['epocas_corpus']:.2f}"
     )
     print(
         f"Cómputo ({plan['criterio']}): {plan['flops_consumidos']:.3e} FLOPs "
@@ -663,6 +681,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--reempaquetar",
         action="store_true",
         help="permite contexto != 1000 si el entrenador reempaqueta las filas sin pérdida",
+    )
+    ap.add_argument(
+        "--limitar-a-datos",
+        action="store_true",
+        help="topa también al prefijo de referencia de la etapa (500k filas en minigolfo / 2M en golfo) sin epochear",
     )
     ap.add_argument("--vocab", type=int, default=VOCAB_OFICIAL)
     ap.add_argument("--lote", type=int, default=LOTE_DEFECTO, help="bloques por paso de entrenamiento")
@@ -715,6 +738,7 @@ def main(argv: list[str] | None = None) -> None:
         lote=args.lote,
         contexto=args.contexto,
         permitir_reempaquetado=args.reempaquetar,
+        limitar_a_datos=args.limitar_a_datos,
     )
     imprimir_informe(medida, plan)
     if args.json:

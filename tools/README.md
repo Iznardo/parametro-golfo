@@ -20,11 +20,11 @@ Ejecuta un paso completo (`forward` + `backward`) con `torch.utils.flop_counter.
 
 ## Regla de presupuesto
 
-Sin repetir datos del prefijo de cada etapa:
+El límite principal es el **presupuesto de FLOPs** (`3 × 10¹⁷` en minigolfo y `1,2 × 10¹⁸` en golfo), redondeado hacia abajo al último lote completo:
 
-- `pasos = min(pasos_por_flops, pasos_por_datos)`, redondeado hacia abajo al último lote completo.
+- **Por defecto (`pasos = pasos_por_flops`):** un modelo más pequeño que 100 M puede consumir más de 500.000 filas en minigolfo (usando los siguientes shards del corpus de 2 M) y volver a empezar en orden si agota los 2 M de filas. El informe indica `shards_necesarios` (de 1 a 4) y `epocas_corpus` sobre el corpus completo.
+- **Modo acotado al prefijo (`--limitar-a-datos` / `limitar_a_datos=True`):** aplica además el tope de 500.000 filas en minigolfo / 2.000.000 en golfo sin repeticiones (como referencia fija de 1 shard en minigolfo).
 - El contexto del plan debe coincidir con el contexto medido. Por defecto se exige `contexto = 1.000` (1 fila del dataset = 1.000 predicciones); para otro contexto hay que indicar explícitamente `--reempaquetar` (`permitir_reempaquetado=True`) si el entrenador reempaqueta las filas sin pérdida.
-- Si el modelo tiene menos cómputo efectivo (p. ej. 75 M denso), se detiene al agotar el prefijo (`limitado_por: datos`). Si tiene más (p. ej. 125 M denso o un 100 M con bucles), se detiene al agotar el presupuesto (`limitado_por: flops`).
 - Para cada uno de los cinco checkpoints (`ck_010`..`ck_100`) informa la fracción de la ejecución y la fracción del presupuesto máximo.
 
 ## Uso rápido

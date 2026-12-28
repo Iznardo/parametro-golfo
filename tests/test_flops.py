@@ -180,15 +180,23 @@ class TestContarFlops(unittest.TestCase):
         self.assertEqual(med_meta["llamadas_sdpa"], 12)
         self.assertEqual(med_meta["avisos"], [])
 
+        # Por defecto el límite son los FLOPs; con limitar_a_datos=True coincide exactamente con baseline/train.py
         plan_mini = plan_presupuesto(med_meta, etapa="minigolfo")
-        self.assertEqual(plan_mini["pasos"], 3906)
-        self.assertEqual(plan_mini["tokens"], 499_968_000)
-        self.assertEqual(plan_mini["limitado_por"], "datos")
+        self.assertEqual(plan_mini["limitado_por"], "flops")
+        self.assertLessEqual(plan_mini["flops_consumidos"], 3 * 10**17)
+        self.assertEqual(plan_mini["pasos"], 4005)
+        self.assertEqual(plan_mini["shards_necesarios"], 2)
 
-        plan_golfo = plan_presupuesto(med_meta, etapa="golfo")
-        self.assertEqual(plan_golfo["pasos"], 15625)
-        self.assertEqual(plan_golfo["tokens"], 2_000_000_000)
-        self.assertEqual(plan_golfo["checkpoints"][1]["paso"], 3906)
+        plan_mini_1shard = plan_presupuesto(med_meta, etapa="minigolfo", limitar_a_datos=True)
+        self.assertEqual(plan_mini_1shard["pasos"], 3906)
+        self.assertEqual(plan_mini_1shard["tokens"], 499_968_000)
+        self.assertEqual(plan_mini_1shard["limitado_por"], "datos")
+        self.assertEqual(plan_mini_1shard["shards_necesarios"], 1)
+
+        plan_golfo_ref = plan_presupuesto(med_meta, etapa="golfo", limitar_a_datos=True)
+        self.assertEqual(plan_golfo_ref["pasos"], 15625)
+        self.assertEqual(plan_golfo_ref["tokens"], 2_000_000_000)
+        self.assertEqual(plan_golfo_ref["checkpoints"][1]["paso"], 3906)
 
     def test_rlm_looped_y_alias_sdpa(self):
         # BloqueLooped usa sdpa_alias importado arriba; verifica que _RastreadorSDPA lo captura.
@@ -268,12 +276,28 @@ class TestContarFlops(unittest.TestCase):
                 },
             }
 
-        p75 = plan_presupuesto(medida_sintetica(75), etapa="minigolfo")
-        self.assertEqual(p75["limitado_por"], "datos")
-        self.assertEqual(p75["pasos"], 3906)
+        # Por defecto (límite solo FLOPs): 50M en minigolfo pasa de 500k filas (2 shards) y 75M en golfo epochea
+        p50_mini = plan_presupuesto(medida_sintetica(50), etapa="minigolfo")
+        self.assertEqual(p50_mini["limitado_por"], "flops")
+        self.assertEqual(p50_mini["pasos"], 7812)
+        self.assertEqual(p50_mini["shards_necesarios"], 2)
+        self.assertFalse(p50_mini["repite_corpus"])
+
+        p75_golfo = plan_presupuesto(medida_sintetica(75), etapa="golfo")
+        self.assertEqual(p75_golfo["limitado_por"], "flops")
+        self.assertEqual(p75_golfo["pasos"], 20833)
+        self.assertEqual(p75_golfo["shards_necesarios"], 4)
+        self.assertTrue(p75_golfo["repite_corpus"])
+        self.assertGreater(p75_golfo["epocas_corpus"], 1.3)
+
+        # Con limitar_a_datos=True: tope en 500k filas sin repeticiones
+        p75_acotado = plan_presupuesto(medida_sintetica(75), etapa="minigolfo", limitar_a_datos=True)
+        self.assertEqual(p75_acotado["limitado_por"], "datos")
+        self.assertEqual(p75_acotado["pasos"], 3906)
 
         p100 = plan_presupuesto(medida_sintetica(100), etapa="minigolfo")
         self.assertEqual(p100["pasos"], 3906)
+        self.assertEqual(p100["shards_necesarios"], 1)
 
         p125_mini = plan_presupuesto(medida_sintetica(125), etapa="minigolfo")
         self.assertEqual(p125_mini["limitado_por"], "flops")
@@ -403,6 +427,7 @@ class TestContarFlops(unittest.TestCase):
                     "minigolfo",
                     "--dispositivo",
                     "meta",
+                    "--limitar-a-datos",
                     "--json",
                     str(out_json),
                 ],

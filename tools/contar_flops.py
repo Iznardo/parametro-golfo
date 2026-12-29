@@ -39,7 +39,6 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from torch.nn.modules.batchnorm import _BatchNorm
 from torch.overrides import TorchFunctionMode
 from torch.utils.flop_counter import FlopCounterMode, bmm_flop
 
@@ -144,13 +143,75 @@ def _sdpa_flops_exactos(
     return int(fwd), int(bwd)
 
 
+_FUNCS_MATMUL = frozenset({
+    torch.matmul,
+    torch.Tensor.matmul,
+    torch.Tensor.__matmul__,
+    torch.bmm,
+    torch.Tensor.bmm,
+})
+_FUNCS_SOFTMAX = frozenset({
+    F.softmax,
+    torch.softmax,
+    torch.Tensor.softmax,
+})
+_FUNCS_PROPAGAR_SCORES = frozenset({
+    torch.div, torch.Tensor.div, torch.Tensor.__truediv__,
+    torch.mul, torch.Tensor.mul, torch.Tensor.__mul__,
+    torch.add, torch.Tensor.add, torch.Tensor.__add__,
+    torch.sub, torch.Tensor.sub, torch.Tensor.__sub__,
+    torch.Tensor.masked_fill, torch.Tensor.masked_fill_,
+    torch.where,
+    torch.clamp, torch.Tensor.clamp,
+    torch.tanh, torch.Tensor.tanh,
+    torch.Tensor.to, torch.Tensor.type_as,
+    torch.Tensor.float, torch.Tensor.half, torch.Tensor.bfloat16,
+    torch.Tensor.contiguous,
+})
+_FUNCS_PROPAGAR_ATTN = frozenset({
+    F.dropout, torch.dropout,
+    torch.Tensor.to, torch.Tensor.type_as,
+    torch.Tensor.float, torch.Tensor.half, torch.Tensor.bfloat16,
+    torch.Tensor.contiguous,
+})
+
+
+def _bmm_flops_par(a: torch.Tensor, b: torch.Tensor) -> tuple[int, int, int]:
+    """Devuelve (fwd, bwd_a, bwd_b) en FLOPs para ``a @ b`` con tensores de >=3D."""
+    ab, m, k = tuple(a.shape[:-2]), a.shape[-2], a.shape[-1]
+    bb, k2, n = tuple(b.shape[:-2]), b.shape[-2], b.shape[-1]
+    if k != k2:
+        raise ValueError(f"Formas incompatibles en matmul: {tuple(a.shape)} y {tuple(b.shape)}.")
+    b_dims = torch.broadcast_shapes(ab, bb)
+    batch = math.prod(b_dims) if b_dims else 1
+    fwd = int(bmm_flop((batch, m, k), (batch, k, n)))
+    bwd_a = int(bmm_flop((batch, m, n), (batch, n, k))) if a.requires_grad else 0
+    bwd_b = int(bmm_flop((batch, k, m), (batch, m, n))) if b.requires_grad else 0
+    return fwd, bwd_a, bwd_b
+
+
 class _RastreadorSDPA(TorchFunctionMode):
-    """Intercepta SDPA aunque se importe con alias o se invoque desde nn.MultiheadAttention."""
+    """Intercepta SDPA (alias o nn.MultiheadAttention) y atención manual ``(q @ k^T) -> softmax -> @ v``."""
 
     def __init__(self) -> None:
         self.registros: list[dict[str, Any]] = []
         self._original = F.scaled_dot_product_attention
         self._en_sdpa = False
+        self._scores: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
+        self._attns: dict[int, tuple[torch.Tensor, dict[str, Any]]] = {}
+
+    def limpiar_cache(self) -> None:
+        self._scores.clear()
+        self._attns.clear()
+
+    def _buscar_en_args(self, tabla: dict[int, tuple[torch.Tensor, dict[str, Any]]], args, kwargs):
+        for v in args:
+            if isinstance(v, torch.Tensor) and id(v) in tabla:
+                return tabla[id(v)][1]
+        for v in kwargs.values():
+            if isinstance(v, torch.Tensor) and id(v) in tabla:
+                return tabla[id(v)][1]
+        return None
 
     def _ejecutar_sdpa(self, args, kwargs):
         query = args[0] if len(args) > 0 else kwargs["query"]
@@ -164,6 +225,7 @@ class _RastreadorSDPA(TorchFunctionMode):
             bool(is_causal) and attn_mask is None and query.shape[-2] == key.shape[-2]
         )
         registro: dict[str, Any] = {
+            "origen": "sdpa",
             "fwd": fwd,
             "bwd_potencial": bwd_potencial,
             "bwd_ejecutado": 0,
@@ -198,13 +260,76 @@ class _RastreadorSDPA(TorchFunctionMode):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         F.scaled_dot_product_attention = self._original
+        self.limpiar_cache()
         return super().__exit__(exc_type, exc_val, exc_tb)
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
         if func is self._original and not self._en_sdpa:
             return self._ejecutar_sdpa(args, kwargs)
-        return func(*args, **kwargs)
+
+        out = func(*args, **kwargs)
+        if self._en_sdpa or not isinstance(out, torch.Tensor):
+            return out
+
+        if func in _FUNCS_MATMUL and len(args) >= 2:
+            a, b = args[0], args[1]
+            if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.ndim >= 3 and b.ndim >= 3:
+                if id(a) in self._attns:
+                    info_qk = self._attns[id(a)][1]
+                    fwd_pv, bwd_attn, bwd_v = _bmm_flops_par(a, b)
+                    registro: dict[str, Any] = {
+                        "origen": "manual",
+                        "fwd": info_qk["fwd_qk"] + fwd_pv,
+                        "bwd_potencial": info_qk["bwd_qk"] + bwd_attn + bwd_v,
+                        "bwd_ejecutado": 0,
+                        "factor_causal": 1.0,
+                        "is_causal": False,
+                    }
+                    self.registros.append(registro)
+
+                    scores_t = info_qk["scores_tensor"]
+                    bwd_qk = info_qk["bwd_qk"]
+                    if isinstance(scores_t, torch.Tensor) and scores_t.requires_grad and bwd_qk > 0:
+                        def _en_bwd_qk(_grad, reg=registro, val=bwd_qk):
+                            reg["bwd_ejecutado"] += val
+
+                        scores_t.register_hook(_en_bwd_qk)
+
+                    bwd_pv = bwd_attn + bwd_v
+                    if out.requires_grad and bwd_pv > 0:
+                        def _en_bwd_pv(_grad, reg=registro, val=bwd_pv):
+                            reg["bwd_ejecutado"] += val
+
+                        out.register_hook(_en_bwd_pv)
+                else:
+                    fwd_qk, bwd_q, bwd_k = _bmm_flops_par(a, b)
+                    self._scores[id(out)] = (
+                        out,
+                        {
+                            "scores_tensor": out,
+                            "fwd_qk": fwd_qk,
+                            "bwd_qk": bwd_q + bwd_k,
+                        },
+                    )
+        elif func in _FUNCS_SOFTMAX:
+            info = self._buscar_en_args(self._scores, args, kwargs)
+            if info is not None:
+                self._attns[id(out)] = (out, info)
+        elif func in _FUNCS_PROPAGAR_SCORES:
+            info = self._buscar_en_args(self._scores, args, kwargs)
+            if info is not None:
+                self._scores[id(out)] = (out, info)
+            elif func in _FUNCS_PROPAGAR_ATTN:
+                info_a = self._buscar_en_args(self._attns, args, kwargs)
+                if info_a is not None:
+                    self._attns[id(out)] = (out, info_a)
+        elif func in _FUNCS_PROPAGAR_ATTN:
+            info_a = self._buscar_en_args(self._attns, args, kwargs)
+            if info_a is not None:
+                self._attns[id(out)] = (out, info_a)
+
+        return out
 
 
 def _tiene_checkpoint_reentrante(tensor: torch.Tensor) -> bool:
@@ -295,19 +420,22 @@ def medir_flops(
 
     dev = _resolver_dispositivo(modelo, dispositivo)
 
-    # Preserva modos por submódulo, gradientes previos, BatchNorm y Embedding(max_norm).
+    # Preserva modos por submódulo, gradientes previos, todos los buffers (BatchNorm,
+    # InstanceNorm, spectral_norm, etc.) y pesos de Embedding/EmbeddingBag con max_norm.
     modos_previos = {m: m.training for m in modelo.modules()}
     grads_previos = {p: p.grad for p in modelo.parameters() if p.grad is not None}
     tensores_restaurar: list[tuple[torch.Tensor, torch.Tensor]] = []
     if dev.type != "meta":
+        vistos_restore: set[int] = set()
+        for buf in modelo.buffers():
+            if id(buf) not in vistos_restore:
+                vistos_restore.add(id(buf))
+                tensores_restaurar.append((buf, buf.detach().clone()))
         for m in modelo.modules():
-            if isinstance(m, _BatchNorm):
-                for attr in ("running_mean", "running_var", "num_batches_tracked"):
-                    buf = getattr(m, attr, None)
-                    if isinstance(buf, torch.Tensor):
-                        tensores_restaurar.append((buf, buf.detach().clone()))
-            elif isinstance(m, (torch.nn.Embedding, torch.nn.EmbeddingBag)) and m.max_norm is not None:
-                tensores_restaurar.append((m.weight, m.weight.detach().clone()))
+            if isinstance(m, (torch.nn.Embedding, torch.nn.EmbeddingBag)) and m.max_norm is not None:
+                if id(m.weight) not in vistos_restore:
+                    vistos_restore.add(id(m.weight))
+                    tensores_restaurar.append((m.weight, m.weight.detach().clone()))
 
     rastreador = _RastreadorSDPA()
     reentrante_detectado = False
@@ -407,6 +535,11 @@ def medir_flops(
     sin_atencion = total_bruto - sdpa_bruto
     total_causal = sin_atencion + sdpa_causal
 
+    llamadas_sdpa = sum(1 for c in rastreador.registros if c["origen"] == "sdpa")
+    llamadas_atencion_manual = sum(1 for c in rastreador.registros if c["origen"] == "manual")
+    bmm_total = fwd_ops.get("aten.bmm", 0) + bwd_ops.get("aten.bmm", 0)
+    bmm_sin_clasificar = max(bmm_total - sdpa_bruto, 0)
+
     avisos: list[str] = []
     if logits.shape[-1] != VOCAB_OFICIAL:
         avisos.append(
@@ -422,6 +555,12 @@ def medir_flops(
         avisos.append(
             "Los FLOPs por token sin atención son muy bajos respecto a los parámetros entrenables "
             "(esperable en MoE muy disperso, o señal de kernels/recurrencias no rastreados por FlopCounterMode)."
+        )
+    if bmm_sin_clasificar > 0:
+        avisos.append(
+            f"Hay {bmm_sin_clasificar / tokens_medidos / 1e6:.2f}M FLOPs/token de aten.bmm sin clasificar "
+            "como atención; si corresponden a atención causal manual con un patrón no estándar, usa "
+            "F.scaled_dot_product_attention(..., is_causal=True) para que queden separados de sin_atencion."
         )
 
     flops_sin_atencion_tok = sin_atencion / tokens_medidos
@@ -449,7 +588,9 @@ def medir_flops(
             "forward_bruto": fwd_total / tokens_medidos,
             "backward_bruto": bwd_total / tokens_medidos,
         },
-        "llamadas_sdpa": len(rastreador.registros),
+        "llamadas_sdpa": llamadas_sdpa,
+        "llamadas_atencion_manual": llamadas_atencion_manual,
+        "bmm_sin_clasificar_por_token": bmm_sin_clasificar / tokens_medidos,
         "operaciones_forward": fwd_ops,
         "operaciones_backward": bwd_ops,
         "avisos": avisos,

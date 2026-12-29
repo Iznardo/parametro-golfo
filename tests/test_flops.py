@@ -9,6 +9,7 @@ import textwrap
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -504,6 +505,72 @@ class TestContarFlops(unittest.TestCase):
             medir_flops(m_mha, contexto=16, vocab=64, dispositivo="cpu", semilla=2**64)
         self.assertFalse(m_mha.training)
         self.assertIs(m_mha.emb.weight.grad, grad_ok)
+
+    def test_atencion_manual_mismo_plan_que_sdpa_en_baseline(self):
+        import model as base_mod
+
+        def manual(q, k, v, is_causal=False):
+            assert is_causal
+            a = (q @ k.transpose(-2, -1)) / q.size(-1) ** 0.5
+            mask = torch.ones(a.shape[-2:], dtype=torch.bool, device=q.device).tril()
+            return a.masked_fill(~mask, -torch.inf).softmax(-1) @ v
+
+        with torch.device("meta"):
+            modelo = GPT(**BASELINE_KWARGS).to("meta")
+
+        med_sdpa = medir_flops(modelo, contexto=1000, vocab=VOCAB_OFICIAL, dispositivo="meta")
+        plan_sdpa = plan_presupuesto(med_sdpa, etapa="minigolfo")
+
+        alt_f = SimpleNamespace(
+            scaled_dot_product_attention=manual,
+            gelu=base_mod.F.gelu,
+            linear=base_mod.F.linear,
+        )
+        with patch.object(base_mod, "F", alt_f):
+            med_man = medir_flops(modelo, contexto=1000, vocab=VOCAB_OFICIAL, dispositivo="meta")
+        plan_man = plan_presupuesto(med_man, etapa="minigolfo")
+
+        self.assertEqual(med_man["llamadas_atencion_manual"], 12)
+        self.assertEqual(med_man["bmm_sin_clasificar_por_token"], 0.0)
+        self.assertEqual(med_man["flops_por_token"]["total_bruto"], med_sdpa["flops_por_token"]["total_bruto"])
+        self.assertEqual(med_man["flops_por_token"]["atencion_bruta"], med_sdpa["flops_por_token"]["atencion_bruta"])
+        self.assertEqual(med_man["flops_por_token"]["sin_atencion"], med_sdpa["flops_por_token"]["sin_atencion"])
+        self.assertEqual(plan_man["pasos"], plan_sdpa["pasos"])
+        self.assertEqual(plan_man["tokens"], plan_sdpa["tokens"])
+        self.assertEqual(plan_man["checkpoints"], plan_sdpa["checkpoints"])
+
+    def test_preserva_buffers_de_instancenorm_y_spectral_norm(self):
+        class ModeloConCapa(nn.Module):
+            def __init__(self, capa: nn.Module):
+                super().__init__()
+                self.emb = nn.Embedding(16, 8)
+                self.capa = capa
+                self.head = nn.Linear(8, 16)
+
+            def forward(self, idx):
+                x = self.emb(idx)
+                if isinstance(self.capa, nn.InstanceNorm1d):
+                    h = self.capa(x.transpose(1, 2)).transpose(1, 2)
+                else:
+                    h = self.capa(x)
+                return self.head(h)
+
+        torch.manual_seed(101)
+        capas = (
+            nn.InstanceNorm1d(8, track_running_stats=True),
+            nn.utils.parametrizations.spectral_norm(nn.Linear(8, 8)),
+        )
+        for capa in capas:
+            with self.subTest(capa=type(capa).__name__):
+                modelo = ModeloConCapa(capa).eval()
+                bufs_antes = {k: v.detach().clone() for k, v in modelo.named_buffers()}
+                params_antes = {k: v.detach().clone() for k, v in modelo.named_parameters()}
+                medir_flops(modelo, contexto=8, vocab=16, batch_size=2, dispositivo="cpu")
+                self.assertFalse(modelo.training)
+                for k, v in modelo.named_buffers():
+                    self.assertTrue(torch.equal(v, bufs_antes[k]), f"buffer modificado: {k}")
+                for k, v in modelo.named_parameters():
+                    self.assertTrue(torch.equal(v, params_antes[k]), f"parámetro modificado: {k}")
 
 
 if __name__ == "__main__":

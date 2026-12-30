@@ -1,0 +1,502 @@
+"""Modal runner for Generacion del 27 Parametro Minigolfo contenders (lorca, cernuda, salinas).
+
+Workspace: iznardo | Persistent Volume: minigolfo-27-vol
+
+Usage:
+  1) Cache official dataset + frozen eval v1.2 once (~2 min on CPU, ~$0.01):
+       modal run modal_app.py::prepare_data
+
+  2) Run parallel 125M-token proxies (~25% of Minigolfo, ~$0.50 each on H200) + official lm-eval:
+       modal run modal_app.py::run_bakeoff
+
+  3) Run full 500M-token Minigolfo run + official 5-checkpoint lm-eval (ck_010..ck_100):
+       modal run modal_app.py::run_full --preset lorca --smooth-ramp
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import modal
+
+APP_NAME = "minigolfo-gen27"
+VOL_NAME = "minigolfo-27-vol"
+VOL_PATH = "/vol"
+REPO_URL = "https://github.com/cervanteslabs/parametro-golfo.git"
+
+app = modal.App(APP_NAME)
+vol = modal.Volume.from_name(VOL_NAME, create_if_missing=True)
+
+LOCAL_DIR = Path(__file__).resolve().parent
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git")
+    .pip_install(
+        "torch==2.6.0",
+        "transformers==4.57.6",
+        "lm_eval[hf]==0.4.13",
+        "datasets==4.4.2",
+        "pyarrow>=17.0.0",
+        "safetensors>=0.4.5",
+        "huggingface_hub>=0.28.0",
+        "accelerate>=1.2.0",
+        "numpy>=1.26.0",
+    )
+    .add_local_file(str(LOCAL_DIR / "modeling_gen27.py"), "/code/modeling_gen27.py")
+    .add_local_file(str(LOCAL_DIR / "optim_gen27.py"), "/code/optim_gen27.py")
+    .add_local_file(str(LOCAL_DIR / "flops_audit.py"), "/code/flops_audit.py")
+    .add_local_file(str(LOCAL_DIR / "train_gen27.py"), "/code/train_gen27.py")
+    .add_local_file(str(LOCAL_DIR / "test_integrity.py"), "/code/test_integrity.py")
+)
+
+
+@app.function(image=image, volumes={VOL_PATH: vol}, cpu=4, memory=16384, timeout=1800)
+def prepare_data_remote():
+    sys.path.insert(0, "/code")
+    from train_gen27 import ensure_shard_cache, ensure_tokenizer, ensure_val_proxy
+
+    cache_dir = Path(VOL_PATH) / "cache"
+    eval_repo = Path(VOL_PATH) / "parametro-golfo-eval"
+
+    print("1/4 Downloading & verifying official tokenizer...", flush=True)
+    tok_path = ensure_tokenizer(cache_dir)
+    print(f"    OK: {tok_path}", flush=True)
+
+    print("2/4 Downloading & caching Minigolfo shard 0 (500,000 rows)...", flush=True)
+    _, _, _, n0 = ensure_shard_cache(cache_dir, shard=0)
+    vol.commit()
+    print(f"    OK: shard 0 = {n0} rows", flush=True)
+
+    print("3/4 Building zero-contamination val proxy from shard 3 tail...", flush=True)
+    vp = ensure_val_proxy(cache_dir, tok_path)
+    vol.commit()
+    print(f"    OK: val_proxy = {len(vp['tokens'])} rows", flush=True)
+
+    print("4/4 Syncing official frozen evals/bpb_heldout v1.2 from cervanteslabs/parametro-golfo...", flush=True)
+    if not (eval_repo / ".git").exists():
+        subprocess.run(["git", "clone", "--depth", "1", REPO_URL, str(eval_repo)], check=True)
+    else:
+        subprocess.run(["git", "-C", str(eval_repo), "pull", "--ff-only"], check=True)
+
+    vol.commit()
+    return {"shard0_rows": n0, "val_proxy_rows": int(len(vp["tokens"])), "eval_repo": str(eval_repo)}
+
+
+def _run_official_eval(ck_dir: Path, eval_out: Path, batch_size: str = "16") -> dict:
+    eval_repo = Path(VOL_PATH) / "parametro-golfo-eval"
+    tasks_dir = eval_repo / "evals" / "bpb_heldout" / "tasks"
+    bpb_tool = eval_repo / "evals" / "bpb_heldout" / "tools" / "bpb_ponderado.py"
+    eval_out.mkdir(parents=True, exist_ok=True)
+
+    model_args = f"pretrained={ck_dir},prefix_token_id=1,trust_remote_code=True,dtype=float32"
+    cmd = [
+        sys.executable,
+        "-m",
+        "lm_eval",
+        "--model",
+        "hf",
+        "--model_args",
+        model_args,
+        "--tasks",
+        "spanislm_bpb_heldout",
+        "--include_path",
+        str(tasks_dir),
+        "--batch_size",
+        batch_size,
+        "--output_path",
+        str(eval_out),
+    ]
+    subprocess.run(cmd, check=True, cwd=str(eval_repo))
+
+    found = list(eval_out.rglob("results_*.json"))
+    assert len(found) == 1, f"Expected 1 results_*.json in {eval_out}, got {found}"
+    res_json = found[0]
+
+    # Validate & score with official bpb_ponderado.py
+    proc = subprocess.run(
+        [sys.executable, str(bpb_tool), str(res_json)],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=str(eval_repo),
+    )
+    print(f"OFFICIAL BPB ({ck_dir.name}):\n{proc.stdout}", flush=True)
+    scores = {}
+    for line in proc.stdout.strip().splitlines():
+        k, v = line.split(":", 1)
+        scores[k.strip()] = float(v.strip())
+    scores["results_json"] = str(res_json)
+    return scores
+
+
+@app.function(
+    image=image,
+    volumes={VOL_PATH: vol},
+    gpu="H200",
+    cpu=8,
+    memory=32768,
+    timeout=7200,
+)
+def train_and_eval_remote(
+    preset: str,
+    run_name: str,
+    max_rows: int = 125_000,
+    batch: int = 32,
+    micro: int = 32,
+    seed: int = 101,
+    cuts: str = "100",
+    smooth_ramp: bool = False,
+    save_branch_pct: int = 0,
+    branch_from: str = "",
+    lr_floor: float | None = None,
+    ema_rate: float | None = None,
+    eval_cuts: str = "100",
+    extra_args: list[str] | None = None,
+) -> dict:
+    sys.path.insert(0, "/code")
+    vol.reload()
+
+    out_dir = Path(VOL_PATH) / "runs" / run_name
+    cache_dir = Path(VOL_PATH) / "cache"
+
+    cmd = [
+        sys.executable,
+        "/code/train_gen27.py",
+        "--preset", preset,
+        "--out", str(out_dir),
+        "--cache-dir", str(cache_dir),
+        "--seed", str(seed),
+        "--max-rows", str(max_rows),
+        "--batch", str(batch),
+        "--micro", str(micro),
+        "--cuts", cuts,
+        "--eval-proxy",
+    ]
+    if smooth_ramp:
+        cmd.append("--smooth-ramp")
+    if save_branch_pct > 0:
+        cmd += ["--save-branch-pct", str(save_branch_pct)]
+    if branch_from:
+        cmd += ["--branch-from", branch_from]
+    if lr_floor is not None:
+        cmd += ["--lr-floor", str(lr_floor)]
+    if ema_rate is not None:
+        cmd += ["--ema-rate", str(ema_rate)]
+    if extra_args:
+        cmd += list(extra_args)
+
+    print("RUNNING:", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+    vol.commit()
+
+    eval_results = {}
+    for pct_s in eval_cuts.split(","):
+        pct_s = pct_s.strip()
+        if not pct_s:
+            continue
+        ck_name = f"ck_{int(pct_s):03d}"
+        ck_dir = out_dir / ck_name
+        if ck_dir.is_dir():
+            eval_results[ck_name] = _run_official_eval(ck_dir, out_dir / "eval_bpb" / ck_name)
+    (out_dir / "official_eval_summary.json").write_text(json.dumps(eval_results, indent=2) + "\n", encoding="utf-8")
+    vol.commit()
+
+    resumen = json.loads((out_dir / "resumen.json").read_text(encoding="utf-8"))
+    return {
+        "run_name": run_name,
+        "preset": preset,
+        "smooth_ramp": smooth_ramp,
+        "tokens": resumen["tokens"],
+        "horas_gpu": resumen["horas_gpu"],
+        "tokens_por_s": resumen["tokens_por_s"],
+        "vram_max_gb": resumen["vram_max_gb"],
+        "flops_full_500m": resumen["budget_full_500m"]["flops_reported"],
+        "proxy_bpb_exam": (resumen.get("proxy_eval") or {}).get("main", {}).get("proxy_bpb_exam"),
+        "official_eval": eval_results,
+    }
+
+
+@app.function(image=image, cpu=4, memory=16384, timeout=600)
+def verify_integrity_remote() -> str:
+    proc = subprocess.run(
+        [sys.executable, "/code/test_integrity.py"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.stdout:
+        print(proc.stdout, flush=True)
+    if proc.stderr:
+        print(proc.stderr, file=sys.stderr, flush=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"test_integrity.py failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
+    return proc.stdout
+
+
+@app.local_entrypoint()
+def verify_and_prepare():
+    h_test = verify_integrity_remote.spawn()
+    h_data = prepare_data_remote.spawn()
+    test_out = h_test.get()
+    data_res = h_data.get()
+    print("=== INTEGRITY & FLOPS AUDIT ===\n" + test_out)
+    print("=== DATA CACHE READY ===\n" + json.dumps(data_res, indent=2))
+
+
+@app.function(
+    image=image,
+    volumes={VOL_PATH: vol},
+    secrets=[modal.Secret.from_name("hf-write-secret")],
+    cpu=4,
+    memory=16384,
+    timeout=1800,
+)
+def publish_to_hf_remote(run_name: str, repo_suffix: str, card_md: str) -> dict:
+    import os
+    from huggingface_hub import HfApi
+
+    vol.reload()
+    token = os.environ["HF_TOKEN"].strip()
+    api = HfApi(token=token)
+    user = api.whoami()["name"]
+    repo_id = f"{user}/{repo_suffix}"
+
+    run_dir = Path(VOL_PATH) / "runs" / run_name
+    assert run_dir.is_dir(), f"Missing run dir: {run_dir}"
+    for ck in ("ck_010", "ck_025", "ck_050", "ck_075", "ck_100"):
+        assert (run_dir / ck / "model.safetensors").is_file(), f"Missing {ck}/model.safetensors"
+        assert (run_dir / ck / "config.json").is_file(), f"Missing {ck}/config.json"
+        assert (run_dir / ck / "modeling_gen27.py").is_file(), f"Missing {ck}/modeling_gen27.py"
+
+    (run_dir / "HF_README.md").write_text(card_md, encoding="utf-8")
+
+    api.create_repo(repo_id=repo_id, repo_type="model", private=False, exist_ok=True)
+    # Upload README.md + all 5 checkpoints cleanly in one commit
+    staging = Path("/tmp/hf_stage") / repo_suffix
+    if staging.exists():
+        import shutil
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    (staging / "README.md").write_text(card_md, encoding="utf-8")
+    for ck in ("ck_010", "ck_025", "ck_050", "ck_075", "ck_100"):
+        dst_ck = staging / ck
+        dst_ck.mkdir()
+        for fname in ("config.json", "model.safetensors", "modeling_gen27.py", "tokenizer.json", "tokenizer_config.json"):
+            src_f = run_dir / ck / fname
+            if src_f.is_file():
+                os.symlink(src_f, dst_ck / fname)
+
+    commit_info = api.upload_folder(
+        folder_path=str(staging),
+        repo_id=repo_id,
+        repo_type="model",
+        commit_message=f"Publish {repo_suffix} Minigolfo checkpoints (ck_010..ck_100)",
+    )
+    info = api.repo_info(repo_id=repo_id, repo_type="model")
+    return {
+        "run_name": run_name,
+        "repo_id": repo_id,
+        "revision": info.sha,
+        "commit_url": getattr(commit_info, "commit_url", f"https://huggingface.co/{repo_id}/tree/{info.sha}"),
+    }
+
+
+@app.function(
+    image=image,
+    volumes={VOL_PATH: vol},
+    gpu="H200",
+    cpu=8,
+    memory=32768,
+    timeout=3600,
+)
+def verify_envio_remote(envio_name: str, envio_json_text: str, bpb_files: dict[str, str]) -> str:
+    vol.reload()
+    eval_repo = Path(VOL_PATH) / "parametro-golfo-eval"
+    tmp_env = Path("/tmp/verify_envios") / "2026-S53" / envio_name
+    if tmp_env.exists():
+        import shutil
+        shutil.rmtree(tmp_env)
+    (tmp_env / "bpb").mkdir(parents=True)
+    (tmp_env / "envio.json").write_text(envio_json_text, encoding="utf-8")
+    for k, txt in bpb_files.items():
+        (tmp_env / "bpb" / k).write_text(txt, encoding="utf-8")
+
+    # 1) Run official generar.py --comprobar
+    p1 = subprocess.run(
+        [sys.executable, str(eval_repo / "leaderboard" / "generar.py"), "--comprobar", str(tmp_env)],
+        capture_output=True,
+        text=True,
+        cwd=str(eval_repo),
+    )
+    print("=== generar.py --comprobar ===\n" + p1.stdout + p1.stderr, flush=True)
+    if p1.returncode != 0:
+        raise RuntimeError(f"generar.py --comprobar failed:\n{p1.stdout}\n{p1.stderr}")
+
+    # 2) Run official verificar.py --todos --codigo-revisado --lote 16
+    p2 = subprocess.run(
+        [
+            sys.executable,
+            str(eval_repo / "leaderboard" / "verificar.py"),
+            str(tmp_env),
+            "--todos",
+            "--codigo-revisado",
+            "--lote",
+            "16",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(eval_repo),
+    )
+    print("=== verificar.py --todos --codigo-revisado ===\n" + p2.stdout + p2.stderr, flush=True)
+    if p2.returncode != 0:
+        raise RuntimeError(f"verificar.py failed:\n{p2.stdout}\n{p2.stderr}")
+    return p1.stdout + "\n" + p2.stdout
+
+
+@app.local_entrypoint()
+def publish_both_hf():
+    card_pure = (
+        "---\nlicense: apache-2.0\ntags:\n- parametro-golfo\n- minigolfo\n- spanislm\n---\n\n"
+        "# lorca (Parámetro Minigolfo · 1,0235 BPB puro)\n\n"
+        "Modelo causal denso de 97,64 M parámetros (16L × d=640, GQA 10/5, Spline-KAN C1 por canal, "
+        "Canon-A/C, Value Residual v0, U-Net skips, XSA, Gated Attention, doble tabla coprima de bigramas, "
+        "mezcla adaptativa de salida en 6 ramas con recencia aprendida y puntero con distancia relativa y frecuencia causal), "
+        "entrenado con NorMuon V4 + Cautious WD y `wd=0` en tablas léxicas sobre 500 M tokens sin reponderado "
+        "(`2,948e17` FLOPs).\n\n"
+        "- BPB ponderado v1.2 (`ck_100`): **1,0235** (`ES 0,9212 · CA 1,0220 · GL 1,0759 · EU 1,1775`)\n"
+    )
+    card_ramp = (
+        "---\nlicense: apache-2.0\ntags:\n- parametro-golfo\n- minigolfo\n- spanislm\n---\n\n"
+        "# lorca-suave (Parámetro Minigolfo · 1,0203 BPB)\n\n"
+        "Misma arquitectura y optimizador que `lorca` (97,64 M parámetros, 16L × d=640, GQA 10/5, Spline-KAN C1 por canal, "
+        "mezcla adaptativa de salida en 6 ramas y puntero con distancia/frecuencia, NorMuon V4 + Cautious WD), "
+        "añadiendo rampa progresiva suave de pérdida por idioma y dominio (`0 → 1` en el 55 % inicial, ratio ~2,4×, "
+        "media normalizada a 1,0, orden secuencial intacto) sobre 500 M tokens (`2,948e17` FLOPs).\n\n"
+        "- BPB ponderado v1.2 (`ck_100`): **1,0203** (`ES 0,9269 · CA 1,0137 · GL 1,0724 · EU 1,1618`)\n"
+    )
+    h1 = publish_to_hf_remote.spawn("full_lorca_pure_s101", "minigolfo-lorca-s101", card_pure)
+    h2 = publish_to_hf_remote.spawn("full_lorca_ramp_s101", "minigolfo-lorca-suave-s101", card_ramp)
+    r1 = h1.get()
+    r2 = h2.get()
+    print("=== PUBLISHED BOTH TO HUGGING FACE ===")
+    print(json.dumps({"lorca": r1, "lorca-suave": r2}, indent=2))
+
+
+@app.local_entrypoint()
+def verify_both_envios(envios_root: str):
+    root = Path(envios_root)
+    handles = []
+    for name in ("lorca", "lorca-suave"):
+        d = root / name
+        env_txt = (d / "envio.json").read_text(encoding="utf-8")
+        bpb_map = {f.name: f.read_text(encoding="utf-8") for f in sorted((d / "bpb").glob("*.json"))}
+        handles.append((name, verify_envio_remote.spawn(name, env_txt, bpb_map)))
+    for name, h in handles:
+        out = h.get()
+        print(f"\n=== VERIFIED {name} ===\n{out}")
+
+
+@app.local_entrypoint()
+def prepare_data():
+    res = prepare_data_remote.remote()
+    print("PREPARE DATA DONE:", json.dumps(res, indent=2))
+
+
+@app.local_entrypoint()
+def run_bakeoff(max_rows: int = 125_000, seed: int = 101):
+    """Launch lorca, cernuda, and salinas in PARALLEL at 125M tokens (25% Minigolfo)."""
+    jobs = [
+        ("lorca", f"bakeoff_lorca_{max_rows // 1000}m_s{seed}"),
+        ("cernuda", f"bakeoff_cernuda_{max_rows // 1000}m_s{seed}"),
+        ("salinas", f"bakeoff_salinas_{max_rows // 1000}m_s{seed}"),
+    ]
+    handles = [
+        train_and_eval_remote.spawn(
+            preset=p,
+            run_name=rn,
+            max_rows=max_rows,
+            seed=seed,
+            cuts="100",
+            eval_cuts="100",
+        )
+        for p, rn in jobs
+    ]
+    results = [h.get() for h in handles]
+    print("\n================ BAKEOFF RESULTS ================")
+    for r in sorted(results, key=lambda x: x["official_eval"].get("ck_100", {}).get("ponderado", 99.0)):
+        ck = r["official_eval"].get("ck_100", {})
+        print(
+            f"{r['preset']:8s} | BPB={ck.get('ponderado', -1):.4f} "
+            f"(ES {ck.get('es', -1):.4f} CA {ck.get('ca', -1):.4f} GL {ck.get('gl', -1):.4f} EU {ck.get('eu', -1):.4f}) | "
+            f"tok/s={r['tokens_por_s']:.0f} | h={r['horas_gpu']:.3f} | 500M_FLOPs={r['flops_full_500m']/1e17:.4f}e17"
+        )
+    print(json.dumps(results, indent=2))
+
+
+@app.local_entrypoint()
+def run_top1_push(seed: int = 101):
+    """Run salinas 125M (fixed) + full 500M lorca (pure + smooth-ramp) in parallel on 3x H200."""
+    h_salinas = train_and_eval_remote.spawn(
+        preset="salinas",
+        run_name=f"bakeoff_salinas_125m_s{seed}",
+        max_rows=125_000,
+        seed=seed,
+        cuts="100",
+        eval_cuts="100",
+    )
+    h_lorca_pure = train_and_eval_remote.spawn(
+        preset="lorca",
+        run_name=f"full_lorca_pure_s{seed}",
+        max_rows=500_000,
+        seed=seed,
+        cuts="10,25,50,75,100",
+        eval_cuts="10,25,50,75,100",
+        smooth_ramp=False,
+        save_branch_pct=75,
+    )
+    h_lorca_ramp = train_and_eval_remote.spawn(
+        preset="lorca",
+        run_name=f"full_lorca_ramp_s{seed}",
+        max_rows=500_000,
+        seed=seed,
+        cuts="10,25,50,75,100",
+        eval_cuts="10,25,50,75,100",
+        smooth_ramp=True,
+        save_branch_pct=75,
+    )
+    res_salinas = h_salinas.get()
+    print("\n=== SALINAS 125M DONE ===\n" + json.dumps(res_salinas, indent=2), flush=True)
+    res_pure = h_lorca_pure.get()
+    print("\n=== LORCA 500M PURE DONE ===\n" + json.dumps(res_pure, indent=2), flush=True)
+    res_ramp = h_lorca_ramp.get()
+    print("\n=== LORCA 500M RAMP DONE ===\n" + json.dumps(res_ramp, indent=2), flush=True)
+
+
+@app.local_entrypoint()
+def run_full(
+    preset: str = "lorca",
+    run_name: str = "",
+    seed: int = 101,
+    smooth_ramp: bool = False,
+    save_branch_pct: int = 75,
+    branch_from: str = "",
+    lr_floor: float = -1.0,
+    ema_rate: float = -1.0,
+):
+    rn = run_name or f"full_{preset}_{'ramp' if smooth_ramp else 'pure'}_s{seed}"
+    res = train_and_eval_remote.remote(
+        preset=preset,
+        run_name=rn,
+        max_rows=500_000,
+        seed=seed,
+        cuts="10,25,50,75,100",
+        eval_cuts="10,25,50,75,100",
+        smooth_ramp=smooth_ramp,
+        save_branch_pct=save_branch_pct,
+        branch_from=branch_from,
+        lr_floor=(None if lr_floor < 0 else lr_floor),
+        ema_rate=(None if ema_rate < 0 else ema_rate),
+    )
+    print("FULL RUN DONE:", json.dumps(res, indent=2))
